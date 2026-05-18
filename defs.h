@@ -68,6 +68,18 @@ typedef char i8;
 #define DP_FLAG				0x8000
 #define INV_FLAG			0x4000
 #define JMP2_FLAG			0x2000
+// GLV_FLAG: per-jump bit for the GLV endomorphism variant (phi: x -> beta*x).
+// Reserved here; activated only when KernelA implements the GLV path.
+// See RCGpuGLV.h for the design.
+#define GLV_FLAG			0x1000
+
+// Bit layout of a 16-bit JumpsList entry:
+//   [15] DP_FLAG  — point is a Distinguished Point
+//   [14] INV_FLAG — jump used inverted y (y -> -y)
+//   [13] JMP2_FLAG — escape jump (jmp2 table) for L1S2 loop avoidance
+//   [12] GLV_FLAG  — endomorphism variant (jmp_x' = beta * jmp_x)
+//   [11:9] reserved (3 bits free; with PACK_JLIST these are squeezed out)
+//   [8:0] jmp_ind  — 9-bit jump table index (JMP_CNT = 512)
 
 #define MD_LEN				10
 

@@ -6,6 +6,7 @@
 
 #include "defs.h"
 #include "RCGpuUtils.h"
+#include "RCGpuGLV.h" // GLV helpers (constants + MulByBeta); see file for design notes
 
 //imp2 table points for KernelA
 __device__ __constant__ u64 jmp2_table[8 * JMP_CNT];
@@ -117,6 +118,9 @@ __global__ void KernelA(const TKparams Kparams)
 			jmp_table = ((L1S2 >> group) & 1) ? jmp2_table : jmp1_table;
 			Copy_int4_x2(jmp_x, jmp_table + 8 * jmp_ind);
 			Copy_int4_x2(jmp_y, jmp_table + 8 * jmp_ind + 4);
+			// GLV PATCH POINT 1: extract 10th bit of x0[0] (9 bits used for jmp_ind),
+			// conditionally apply MulByBeta(jmp_x). jmp_y unchanged (phi fixes y).
+			// See RCGpuGLV.h for the full integration sketch and trade-off analysis.
 			u32 inv_flag = (u32)y0[0] & 1;
 			if (inv_flag)
 			{
@@ -171,6 +175,11 @@ __global__ void KernelA(const TKparams Kparams)
 			lds_jlist[8 * THREAD_X + (group % 8)] = jmp_ind;
 			if ((group % 8) == 0)
 				st_cs_v4_b32(&jlist[(group / 8) * 32 + (THREAD_X % 32)], *(int4*)&lds_jlist[8 * THREAD_X]); //skip L2 cache
+			// PACK_JLIST PATCH POINT: replace the v4_b32 store above with
+			// pack8_12to3u32 + 3× st_cs_b32 to cut JumpsList traffic by 25%.
+			// Helpers are in RCGpuUtils.h under #ifdef PACK_JLIST. The KernelB
+			// DO_ITER read side needs a symmetric refactor (see note in
+			// RCGpuUtils.h above the helpers) — that is the gating work item.
 
 			if (step_ind + MD_LEN >= STEP_CNT) //store last kangs to be able to find loop exit point
 			{
@@ -182,7 +191,7 @@ __global__ void KernelA(const TKparams Kparams)
 			}
         }
 		jlist += PNT_GROUP_CNT * BLOCK_SIZE / 8;
-    } 
+    }
 
 	Kparams.L1S2[BLOCK_X * BLOCK_SIZE + THREAD_X] = L1S2;
 	//copy kangs from L2 to global
@@ -500,6 +509,10 @@ __device__ __forceinline__ void BuildDP(const TKparams& Kparams, int kang_ind, u
 
 __device__ __forceinline__ bool ProcessJumpDistance(u32 step_ind, u32 d_cur, u64* d, u32 kang_ind, u64* jmp1_d, u64* jmp2_d, const TKparams& Kparams, u64* table, u32* cur_ind, u8 iter)
 {
+	// GLV PATCH POINT 2: when GLV_FLAG is set in d_cur, select the precomputed
+	// lambda * d_i table instead of d_i. Requires CPU-side to upload a second
+	// distance table (Jumps1_lambda) computed as (lambda * EcJumps1[i].dist) mod n.
+	// Add: u64* jmp_d_lambda = ...; then below pick `jmp_d` or `jmp_d_lambda` by GLV_FLAG.
 	u64* jmp_d = (d_cur & JMP2_FLAG) ? jmp2_d : jmp1_d;
 
 	__align__(16) u64 jmp[3];

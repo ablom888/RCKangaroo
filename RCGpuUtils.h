@@ -3,6 +3,7 @@
 // License: GPLv3, see "LICENSE.TXT" file
 // https://github.com/RetiredC
 
+#pragma once
 
 //PTX asm
 //"volatile" is important
@@ -513,6 +514,78 @@ __device__ __forceinline__ void sub_288_P(u32* res)
 // https://tches.iacr.org/index.php/TCHES/article/download/8298/7648/4494
 //a bit tricky
 //res must be at least 288bits
+// ============================================================================
+// JumpsList bit-packing helpers (proposed; gated by PACK_JLIST, default OFF)
+// ============================================================================
+//
+// JumpsList format today: 2 bytes per jump (16-bit word with 9-bit index +
+// 3 flags + 4 reserved bits). Storage: 2 * KangCnt * STEP_CNT bytes
+// (1.5 GB on RTX 4090 at default sizes).
+//
+// Proposed: pack 8 × 12-bit jump descriptors into 3 × u32 (12 bytes vs 16
+// bytes today). This drops both DRAM write (KernelA) and DRAM read
+// (KernelB) of JumpsList by 25%, roughly 1.5 GB → 1.125 GB.
+//
+// Estimated end-to-end gain: 1-3% on RTX 4090, depending on whether the
+// kernel is DRAM-bw bound (it's mostly compute-bound, so the gain is
+// modest).
+//
+// Status: helpers below are correctness-tested in isolation (by inspection).
+// The wiring into KernelA/KernelB is NOT yet done because KernelB's
+// `DO_ITER` macro is unrolled 10× per outer loop iteration, which does not
+// align with the 8-jump pack quantum. Two ways to integrate:
+//
+//   (a) Re-structure KernelB DO_ITER into groups of 8 (or 16), reading
+//       3 (or 6) u32 per group, unpacking inline. Requires changing
+//       STEP_CNT divisor or padding. Moderate effort, full gain realized.
+//   (b) Keep KernelB reads as 16-bit; add a small DRAM-resident "unpacked
+//       shadow" of JumpsList written by KernelA. Defeats the bandwidth
+//       saving — not recommended.
+//
+// Recommended path: (a). The helpers below are ready; the DO_ITER refactor
+// is the real work item and is left as a follow-up.
+
+#ifdef PACK_JLIST
+
+// Pack 8 × 12-bit values into 3 × u32 (96 bits total).
+// Encoding (little-endian on x86/ARM):
+//   word0 = j0 | (j1 << 12) | ((j2 &   0xFF) << 24)
+//   word1 = (j2 >> 8) | (j3 << 4) | (j4 << 16) | ((j5 & 0xF) << 28)
+//   word2 = (j5 >> 4) | (j6 << 8) | (j7 << 20)
+__device__ __forceinline__ void pack8_12to3u32(u32* w, const u16* j)
+{
+	u32 j0 = j[0]; u32 j1 = j[1]; u32 j2 = j[2]; u32 j3 = j[3];
+	u32 j4 = j[4]; u32 j5 = j[5]; u32 j6 = j[6]; u32 j7 = j[7];
+	w[0] = j0 | (j1 << 12) | ((j2 & 0xFF) << 24);
+	w[1] = (j2 >> 8) | (j3 << 4) | (j4 << 16) | ((j5 & 0xF) << 28);
+	w[2] = (j5 >> 4) | (j6 << 8) | (j7 << 20);
+}
+
+// Inverse of pack8_12to3u32. The high 4 bits of each output u16 are zero.
+__device__ __forceinline__ void unpack3u32_to_8x12(u16* j, const u32* w)
+{
+	u32 w0 = w[0]; u32 w1 = w[1]; u32 w2 = w[2];
+	j[0] = (u16)( w0        & 0xFFF);
+	j[1] = (u16)((w0 >> 12) & 0xFFF);
+	j[2] = (u16)(((w0 >> 24) | (w1 << 8)) & 0xFFF);
+	j[3] = (u16)((w1 >> 4)  & 0xFFF);
+	j[4] = (u16)((w1 >> 16) & 0xFFF);
+	j[5] = (u16)(((w1 >> 28) | (w2 << 4)) & 0xFFF);
+	j[6] = (u16)((w2 >> 8)  & 0xFFF);
+	j[7] = (u16)((w2 >> 20) & 0xFFF);
+}
+
+// Cache-streaming u32 store. Mirrors the effect of st.cs.global.v4.b32
+// but for unaligned 4-byte writes. Used for 3-u32 packed records.
+#define st_cs_b32(addr, val)	asm volatile("st.cs.global.b32 [%0], %1;\n":: "l"(addr), "r"(val))
+
+#endif // PACK_JLIST
+
+
+// ============================================================================
+// safegcd InvModP (Bernstein-Yang, 30-bit step)
+// ============================================================================
+
 __device__ __forceinline__ void InvModP(u32* res)
 {
 	int matrix[4], _val, _modp, index, cnt, mx, kbnt;
